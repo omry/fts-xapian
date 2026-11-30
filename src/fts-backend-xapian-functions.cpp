@@ -1249,7 +1249,7 @@ static void fts_backend_xapian_close(struct xapian_fts_backend *backend, const c
 	}
 	if(fts_xapian_settings.verbose>0) i_info("FTS Xapian : All DWs (%s) closed",reason);
 
-	if(!err) fts_backend_xapian_sqlite3_dict_flush(backend,fts_xapian_settings.verbose);
+	if(!err && backend->ddb != NULL) fts_backend_xapian_sqlite3_dict_flush(backend,fts_xapian_settings.verbose);
 
 	sqlite3_close(backend->ddb);
 	backend->ddb = NULL;

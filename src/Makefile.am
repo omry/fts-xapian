@@ -29,7 +29,9 @@ lib21_fts_xapian_plugin_la_SOURCES = \
 	fts-xapian-settings.c
 
 EXTRA_DIST = \
-	fts-backend-xapian-functions.cpp
+	fts-backend-xapian-functions.cpp \
+	fts-native-index.h \
+	fts-native-proof.h
 
 noinst_HEADERS = fts-xapian-plugin.h
 

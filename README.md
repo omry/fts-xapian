@@ -1,3 +1,5 @@
+> **Experimental fork branch:** see [NATIVE-SEARCH.md](NATIVE-SEARCH.md) for the implementation, validation status, known regressions and index compatibility limitations.
+
 FTS Xapian plugin for Dovecot
 =============================
 

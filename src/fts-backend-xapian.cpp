@@ -10,6 +10,13 @@
 #include <cmath>
 extern "C" {
 #include "fts-xapian-plugin.h"
+#include "istream.h"
+#include "str.h"
+#include "rfc822-parser.h"
+#include "message-parser.h"
+#include "message-decoder.h"
+#include "message-header-decode.h"
+#include "message-address.h"
 }
 #include "fts-backend-xapian.h"
 #include <dirent.h>
@@ -48,6 +55,7 @@ struct xapian_fts_backend
 	sqlite3 * ddb;
 	Xapian::WritableDatabase * dbw;
 	long pending;
+	size_t native_pending_terms;
 
 	char * old_guid;
 	char * old_boxname;
@@ -74,6 +82,10 @@ struct xapian_fts_backend_update_context
 	bool isattachment=false;
 	bool tbi_isfield;
 	uint32_t tbi_uid=0;
+	struct mail *native_mail;
+	struct mailbox_transaction_context *native_transaction;
+	uint32_t native_uid;
+	bool native_failed;
 };
 
 static struct fts_xapian_settings fts_xapian_settings;
@@ -84,6 +96,7 @@ struct event_category event_category_fts_xapian = {
 };
 
 #include "fts-backend-xapian-functions.cpp"
+#include "fts-native-index.h"
 
 
 static struct fts_backend *fts_backend_xapian_alloc(void)
@@ -235,24 +248,37 @@ static struct fts_backend_update_context * fts_backend_xapian_update_init(struct
 
 static int fts_backend_xapian_update_deinit(struct fts_backend_update_context *_ctx)
 {
-	struct xapian_fts_backend_update_context *ctx = (struct xapian_fts_backend_update_context *)_ctx;
-	struct xapian_fts_backend *backend = (struct xapian_fts_backend *)ctx->ctx.backend;
-
-	if(fts_xapian_settings.verbose>1) i_info("FTS Xapian: fts_backend_xapian_update_deinit (%s)",backend->path);
-
-	i_free(ctx);
-
-	return 0;
+    auto *ctx = reinterpret_cast<struct xapian_fts_backend_update_context *>(_ctx);
+    auto *backend = reinterpret_cast<struct xapian_fts_backend *>(_ctx->backend);
+    native_release_mail(ctx);
+    bool failed = ctx->native_failed;
+    try {
+        if (backend->dbw != NULL) {
+            backend->dbw->close();
+            delete backend->dbw;
+            backend->dbw = NULL;
+        }
+    } catch (const Xapian::Error &) { failed = true; }
+    i_free(ctx);
+    return failed ? -1 : 0;
 }
 
 static void fts_backend_xapian_update_set_mailbox(struct fts_backend_update_context *_ctx, struct mailbox *box)
 {
-	if(fts_xapian_settings.verbose>1) i_info("FTS Xapian: fts_backend_xapian_update_set_mailbox");
-
-	struct xapian_fts_backend_update_context *ctx = (struct xapian_fts_backend_update_context *)_ctx;
-	struct xapian_fts_backend *backend = (struct xapian_fts_backend *)ctx->ctx.backend;
-
-	fts_backend_xapian_set_box(backend, box);
+    auto *ctx = reinterpret_cast<struct xapian_fts_backend_update_context *>(_ctx);
+    auto *backend = reinterpret_cast<struct xapian_fts_backend *>(_ctx->backend);
+    native_release_mail(ctx);
+    ctx->native_uid = 0;
+    if (box == NULL) return;
+    if (fts_backend_xapian_set_box(backend, box) < 0) {
+        ctx->native_failed = true;
+        return;
+    }
+    ctx->native_transaction = mailbox_transaction_begin(box,
+        static_cast<enum mailbox_transaction_flags>(MAILBOX_TRANSACTION_FLAG_NO_CACHE_DEC |
+                                                   MAILBOX_TRANSACTION_FLAG_NO_NOTIFY),
+        "fts native candidate view");
+    ctx->native_mail = mail_alloc(ctx->native_transaction, static_cast<enum mail_fetch_field>(0), NULL);
 }
 
 static void fts_backend_xapian_update_expunge(struct fts_backend_update_context *_ctx, uint32_t uid)
@@ -282,149 +308,17 @@ static void fts_backend_xapian_update_expunge(struct fts_backend_update_context 
 	if(fts_xapian_settings.verbose>0) i_info("FTS Xapian : Expunge done");
 }
 
-static bool fts_backend_xapian_update_set_build_key(struct fts_backend_update_context *_ctx, const struct fts_backend_build_key *key)
+static bool fts_backend_xapian_update_set_build_key(struct fts_backend_update_context *_ctx,
+                                                   const struct fts_backend_build_key *key)
 {
-	if(fts_xapian_settings.verbose>1) i_info("FTS Xapian: fts_backend_xapian_update_set_build_key");
-
-	struct xapian_fts_backend_update_context *ctx = (struct xapian_fts_backend_update_context *)_ctx;
-
-	struct xapian_fts_backend *backend = (struct xapian_fts_backend *)ctx->ctx.backend;
-
-	ctx->tbi_isfield=false;
-	ctx->tbi_uid=0;
-	ctx->tbi_field=NULL;
-
-	if(backend->guid == NULL)
-	{
-		if(fts_xapian_settings.verbose>0) i_warning("FTS Xapian: Build key %s with no mailbox",key->hdr_name);
-		return FALSE;
-	}
-
-	if((backend->old_guid == NULL) || (strcmp(backend->old_guid,backend->guid)!=0))
-	{
-		fts_backend_xapian_oldbox(backend);
-		backend->old_guid = i_strdup(backend->guid);
-		backend->old_boxname = i_strdup(backend->boxname);
-	}
-
-	const char * type = key->body_content_type;
-	const char * disposition = key->body_content_disposition;
-
-	if(fts_xapian_settings.verbose>1) i_info("FTS Xapian: New part (Header=%s,Type=%s,Disposition=%s)",key->hdr_name,type,disposition);
-
-	// Verify content-type
-	if(key->type == FTS_BACKEND_BUILD_KEY_BODY_PART_BINARY)
-	{
-		if(fts_xapian_settings.verbose>1) i_info("FTS Xapian: Skipping binary part of type '%s'",type);
-		return FALSE;
-	}
-
-	if((type != NULL) && (strncmp(type,"text",4)!=0) && ((disposition==NULL) || ((strstr(disposition,"filename=")==NULL) && (strstr(disposition,"attachment")==NULL))))
-	{
-		if(fts_xapian_settings.verbose>1) i_info("FTS Xapian: Non-binary & non-text part of type '%s'",type);
-		return FALSE;
-	}
-
-	if(!fts_backend_xapian_sqlite3_dict_open(backend)) return FALSE;
-
-	// Verify content-disposition
-	ctx->isattachment=false;
-	if((disposition != NULL) && ((strstr(disposition,"filename=")!=NULL) || (strstr(disposition,"attachment")!=NULL)))
-	{
-		if(fts_xapian_settings.verbose>1) i_info("FTS Xapian: Found part as attachment of type '%s' and disposition '%s'",type,disposition);
-		ctx->isattachment=true;
-	}
-
-	long field = HDR_BODY;
-	if(key->hdr_name!=NULL)
-	{
-		field = fts_backend_xapian_clean_header(key->hdr_name);
-		if(field<0)
-		{
-			if(fts_xapian_settings.verbose>1) i_info("FTS Xapian: Unknown header '%s' of part",key->hdr_name);
-			return FALSE;
-		}
-		if(field<1) field=HDR_BODY;
-	}
-
-	switch (key->type)
-	{
-		case FTS_BACKEND_BUILD_KEY_HDR:
-		case FTS_BACKEND_BUILD_KEY_MIME_HDR:
-			ctx->tbi_isfield=true;
-			ctx->tbi_uid=key->uid;
-			break;
-		case FTS_BACKEND_BUILD_KEY_BODY_PART:
-			ctx->tbi_isfield=false;
-			ctx->tbi_uid=key->uid;
-			break;
-		case FTS_BACKEND_BUILD_KEY_BODY_PART_BINARY:
-		default:
-			return FALSE;
-	}
-
-	long n = backend->threads.size();
-	while(n>0)
-	{
-		n--;
-		if(backend->threads.at(n)->err) return FALSE;
-		if(!(backend->threads.at(n)->started))
-		{
-			backend->threads[n]->launch("Relaunch post error");
-		}
-	}
-
-	ctx->tbi_field = i_strdup_printf("%ld",field);
-
-	if((ctx->tbi_uid>0) && (ctx->tbi_uid != backend->lastuid))
-	{
-		std::string s("FTS Xapian: New doc incoming (#");
-		s.append(std::to_string(ctx->tbi_uid)+")");
-
-		if(fts_xapian_settings.verbose>0) i_info("%s",s.c_str());
-
-		if(backend->threads.size() < backend->max_threads )
-		{
-			XDocsWriter * x = new XDocsWriter(backend,backend->threads.size()+1);
-			x->launch(s.c_str());
-			backend->threads.push_back(x);
-		}
-							  
-		fts_backend_xapian_get_lock(backend, fts_xapian_settings.verbose, s.c_str());
-		{
-			if(backend->lastuid>0)
-			{
-				if(fts_xapian_settings.verbose>0) i_info("FTS Xapian: Previous doc ready to index (#%ld)",backend->lastuid);
-				backend->docs.front()->status=1;	
-			}
-			backend->lastuid = ctx->tbi_uid;
-			backend->docs.insert(backend->docs.begin(),new XDoc(backend));
-		
-			if(fts_xapian_settings.verbose>0) i_info("FTS Xapian: Start indexing #%ld (%s) : Queue size = %ld",backend->lastuid, backend->boxname,backend->docs.size());
-		}
-		fts_backend_xapian_release_lock(backend, fts_xapian_settings.verbose, s.c_str());
-
-		if(backend->docs.size() > (XAPIAN_WRITING_CACHE * 2) )
-		{
-			n=0;
-			while (backend->docs.size() > XAPIAN_WRITING_CACHE)
-			{
-				for(auto & xwr : backend->threads)
-				{
-					if(xwr->err) return FALSE;
-				}
-				n++;
-				if(n>50)
-				{
-					if (fts_xapian_settings.verbose>0) i_info("FTS Xapian: Waiting for queue to be absorbed (pending=%ld)",backend->docs.size());
-					n=0;
-				}
-				std::this_thread::sleep_for(XAPIAN_SLEEP);
-			}
-		}
-	}
-
-	return TRUE;
+    auto *ctx = reinterpret_cast<struct xapian_fts_backend_update_context *>(_ctx);
+    if (ctx->native_uid != key->uid) {
+        ctx->native_uid = key->uid;
+        native_index_uid(ctx, key->uid);
+    }
+    // The native decoded view is already indexed. The outer FTS parser can
+    // skip transformed header/body payloads (HTML stripping, address rewriting).
+    return FALSE;
 }
 
 static void fts_backend_xapian_update_unset_build_key(struct fts_backend_update_context *_ctx)
@@ -469,118 +363,66 @@ static int fts_backend_xapian_update_build_more(struct fts_backend_update_contex
 
 static int fts_backend_xapian_optimize(struct fts_backend *_backend)
 {
-	struct xapian_fts_backend *backend = (struct xapian_fts_backend *) _backend;
-
-	if(fts_xapian_settings.verbose>1) i_info("FTS Xapian: fts_backend_xapian_optimize '%s'",backend->path);
-
-	struct stat sb;
-	if(!( (stat(backend->path, &sb)==0) && S_ISDIR(sb.st_mode)))
-	{
-		i_error("FTS Xapian: Optimize(0) Index folder inexistent");
-		return -1;
-	}
-
-	Xapian::WritableDatabase * db = NULL;
-	sqlite3 * expdb = NULL;
-	DIR* dirp = opendir(backend->path);
-	struct dirent * dp;
-	std::string s;
-	uint32_t uid;
-	int ret=0;
-	std::vector<uint32_t> uids; uids.clear();
-	char *zErrMsg = 0;
-	XResultSet * result = NULL;
-	Xapian::docid docid =0;
-	while ((dp = readdir(dirp)) != NULL)
-	{
-		s = dp->d_name;
-		if((dp->d_type == DT_REG) && s.starts_with("db_") && s.ends_with(suffixExp) )
-		{
-			uids.clear();
-			i_info("FTS Xapian: Optimize (1) : Checking expunges from %s",dp->d_name);
-			if(sqlite3_open_v2(dp->d_name,&expdb,SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_READWRITE,NULL) == SQLITE_OK)
-			{
-				if(fts_xapian_settings.verbose>0) i_info("FTS Xapian: Optimize (2) : Executing %s",selectExpUIDs);
-				if(sqlite3_exec(expdb,selectExpUIDs,fts_backend_xapian_sqlite3_vector_int,&uids,&zErrMsg) != SQLITE_OK)	
-				{
-					i_error("FTS Xapian: Optimize (3) : Can not select IDs (%s) : %s",selectExpUIDs,zErrMsg);
-					if(zErrMsg!=NULL) sqlite3_free(zErrMsg);
-					ret =-1;
-				}
-				s = s.substr(0,s.length()-strlen(suffixExp));
-				if(fts_xapian_settings.verbose>0) i_info("FTS Xapian: Optimize (4) : Opening Xapian DB (%s)",s.c_str());
-				try
-				{
-					bool ok=false;
-					while(!ok)
-					{
-						try
-						{
-							db = new Xapian::WritableDatabase(s.c_str(),Xapian::DB_CREATE_OR_OPEN | Xapian::DB_BACKEND_GLASS);
-							ok=true;
-						}
-						catch(Xapian::Error e)
-						{
-							i_warning("FTS Xapian: Retrying opening DB : %s - %s %s",e.get_type(),e.get_msg().c_str(),e.get_error_string());
-							std::this_thread::sleep_for(XAPIAN_SLEEP);
-						}
-					}
-					long c=0;
-					for(uint32_t n=0;n<uids.size();n++)
-					{
-						uid=uids[n];
-						if(fts_xapian_settings.verbose>0) i_info("FTS Xapian: Optimize (5) Removing DOC UID=%d",uid);
-						XQuerySet * xq = new XQuerySet();
-						xq->add(uid);
-						result=fts_backend_xapian_query(db,xq,1);
-						docid=0; 
-						if((result!=NULL) && (result->size>0))
-						{
-							try
-							{
-								docid = result->data[0];
-								if(fts_xapian_settings.verbose>0) i_info("FTS Xapian: Optimize (5) Removing DOC UID=%d DOCID=%d",uid,docid);
-								db->delete_document(docid);
-								c++;
-								if(c>XAPIAN_WRITING_CACHE) 
-								{
-									i_info("FTS Xapian: Flushing changes on disk");
-									db->commit();
-									c=0;
-								}
-							}
-							catch(Xapian::Error e)
-							{
-								i_error("FTS Xapian: Optimize (6) %s",e.get_msg().c_str());
-							}
-						}
-						else 
-						{
-							if(fts_xapian_settings.verbose>0) i_info("FTS Xapian: Optimize UID=%d (DOCID=%d) inexistent",uid,docid);
-						}
-						if(result!=NULL) { delete(result); result=NULL; }
-						delete(xq);
-						char * u = i_strdup_printf(deleteExpUID,uid);
-						if (sqlite3_exec(expdb,u,NULL,0,&zErrMsg) != SQLITE_OK )
-						{
-							i_error("FTS Xapian : Optimize Sqlite error: %s",zErrMsg);
-							if(zErrMsg!=NULL) sqlite3_free(zErrMsg);
-						}
-						i_free(u);
-					}
-					if(fts_xapian_settings.verbose>0) i_info("FTS Xapian: Optimize - Closing DB %s",s.c_str());
-					fts_backend_xapian_close_db(db,s.c_str(),"fts_optimize",fts_xapian_settings.verbose);
-				}
-				catch(Xapian::Error e)
-				{
-					i_error("FTS Xapian: Optimize (7) %s",e.get_msg().c_str());
-				}
-				sqlite3_close(expdb);
-			}
-		}
-	}
-	closedir(dirp);
-	return ret;
+    auto *backend = reinterpret_cast<struct xapian_fts_backend *>(_backend);
+    DIR *dirp = opendir(backend->path);
+    if (dirp == NULL) return -1;
+    int ret = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dirp)) != NULL) {
+        std::string name = entry->d_name;
+        if (!name.starts_with("db_") || !name.ends_with(suffixExp)) continue;
+        // readdir names are relative to the index directory, not process cwd.
+        std::string path = std::string(backend->path)+"/"+name;
+        struct stat sb;
+        if (stat(path.c_str(), &sb) != 0 || !S_ISREG(sb.st_mode)) continue;
+        sqlite3 *raw = NULL;
+        int opened = sqlite3_open_v2(path.c_str(), &raw,
+            SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_READWRITE, NULL);
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> expdb(raw, sqlite3_close);
+        if (opened != SQLITE_OK) { ret = -1; continue; }
+        try {
+            std::unique_ptr<Xapian::WritableDatabase> db;
+            for (;;) {
+                // Bound queue memory and transaction size even after a long
+                // maintenance gap. Keep queued UIDs until Xapian commits.
+                std::vector<uint32_t> uids;
+                if (sqlite3_exec(raw, "select ID from expunges order by ID limit 1024;",
+                    fts_backend_xapian_sqlite3_vector_int, &uids, NULL) != SQLITE_OK)
+                    throw std::runtime_error("expunge queue read");
+                if (uids.empty()) break;
+                if (!db) {
+                    std::string index = path.substr(0,path.size()-strlen(suffixExp));
+                    db.reset(native_open_writer(index.c_str(), Xapian::DB_OPEN |
+                                                Xapian::DB_BACKEND_GLASS));
+                }
+                // Q<uid> is shared by native and legacy index formats. Deleting
+                // by term avoids one ranked search and Document load per UID.
+                for (uint32_t uid : uids) db->delete_document("Q"+std::to_string(uid));
+                db->commit();
+                // Crash/retry before queue removal is safe: deletions are
+                // idempotent. Never drop queue rows before index persistence.
+                if (sqlite3_exec(raw,"begin immediate;",NULL,NULL,NULL) != SQLITE_OK)
+                    throw std::runtime_error("expunge queue lock");
+                for (uint32_t uid : uids) {
+                    std::string sql = "delete from expunges where ID="+std::to_string(uid)+";";
+                    if (sqlite3_exec(raw,sql.c_str(),NULL,NULL,NULL) != SQLITE_OK)
+                        throw std::runtime_error("expunge queue delete");
+                }
+                if (sqlite3_exec(raw,"commit;",NULL,NULL,NULL) != SQLITE_OK)
+                    throw std::runtime_error("expunge queue commit");
+            }
+            if (db) db->close();
+        } catch (const Xapian::Error &) {
+            i_error("FTS Xapian: expunge maintenance failed; queued UIDs retained");
+            ret = -1;
+        } catch (const std::exception &) {
+            i_error("FTS Xapian: expunge maintenance failed; queued UIDs retained");
+            ret = -1;
+        }
+        // Also releases any incomplete SQLite transaction after failure.
+    }
+    closedir(dirp);
+    return ret;
 }
 
 static int fts_backend_xapian_rescan(struct fts_backend *_backend)
@@ -603,72 +445,114 @@ static int fts_backend_xapian_rescan(struct fts_backend *_backend)
 	return 0;
 }
 
+/* Gram conjunctions are necessary conditions, not exact substring proofs.
+   Keep lower and upper
+   bounds and let Dovecot verify uncertain messages against the original query.
+   In particular, NOT must swap the bounds; complementing an approximate match
+   set alone would discard real matches. */
+struct xapian_match_bounds {
+	Xapian::Query definite;
+	Xapian::Query possible;
+    bool exact=false;
+};
+
+static xapian_match_bounds
+fts_backend_xapian_bounds(struct fts_backend *backend, struct mail_search_arg *args, const Xapian::Database &db,
+			 bool and_args)
+{
+	xapian_match_bounds result = {
+		and_args ? Xapian::Query::MatchAll : Xapian::Query::MatchNothing,
+		and_args ? Xapian::Query::MatchAll : Xapian::Query::MatchNothing, true
+	};
+	bool handled = false;
+	for (struct mail_search_arg *a = args; a != NULL; a = a->next) {
+		long header;
+		switch (a->type) {
+		case SEARCH_TEXT: header = NATIVE_TEXT; break;
+		case SEARCH_BODY: header = NATIVE_BODY; break;
+		case SEARCH_HEADER:
+		case SEARCH_HEADER_ADDRESS:
+		case SEARCH_HEADER_COMPRESS_LWSP:
+			header = a->hdr_field_name == NULL ? -1 :
+				fts_backend_xapian_clean_header(a->hdr_field_name);
+			if (header < 1) continue; /* Dovecot evaluates unindexed headers. */
+            if (a->type == SEARCH_HEADER_ADDRESS && (header<2 || header>5)) continue;
+			break;
+		default: continue; /* Dovecot handles nested levels and other predicates. */
+		}
+		if (a->no_fts) continue;
+		auto match = native_candidates(backend, db, header, a->value.str);
+		xapian_match_bounds leaf = { match.definite, match.possible, match.exact };
+		if (a->match_not) {
+			leaf.definite = Xapian::Query(Xapian::Query::OP_AND_NOT,
+				Xapian::Query::MatchAll, match.possible);
+			leaf.possible = Xapian::Query(Xapian::Query::OP_AND_NOT,
+                Xapian::Query::MatchAll, match.definite);
+		}
+		Xapian::Query::op op = and_args ? Xapian::Query::OP_AND : Xapian::Query::OP_OR;
+        result.exact=result.exact&&leaf.exact;
+		result.definite = Xapian::Query(op, result.definite, leaf.definite);
+		result.possible = Xapian::Query(op, result.possible, leaf.possible);
+		a->match_always = true;
+		handled = true;
+	}
+	if (!handled) return { Xapian::Query::MatchNothing, Xapian::Query::MatchAll };
+	return result;
+}
+
+static void
+fts_backend_xapian_collect(Xapian::Database &db, const Xapian::Query &query,
+			  ARRAY_TYPE(seq_range) *uids)
+{
+    if (query.empty()) return;
+    Xapian::Enquire enquire(db);
+    enquire.set_query(query);
+    enquire.set_weighting_scheme(Xapian::BoolWeight());
+    enquire.set_docid_order(Xapian::Enquire::ASCENDING);
+    Xapian::MSet matches = enquire.get_mset(0, db.get_doccount());
+    std::vector<uint32_t> ordered;
+    ordered.reserve(matches.size());
+    auto values = db.valuestream_begin(1);
+    for (auto it = matches.begin(); it != matches.end(); ++it) {
+        values.skip_to(*it);
+        if (values == db.valuestream_end(1) || values.get_docid() != *it)
+            throw Xapian::DatabaseCorruptError("FTS candidate UID is absent");
+        double uid = Xapian::sortable_unserialise(*values);
+        if (uid < 1 || uid > UINT32_MAX || uid != std::floor(uid))
+            throw Xapian::DatabaseCorruptError("FTS candidate UID is invalid");
+        ordered.push_back(static_cast<uint32_t>(uid));
+    }
+    // UID insertion otherwise becomes quadratic on shuffled old docids.
+    std::sort(ordered.begin(), ordered.end());
+    for (uint32_t uid : ordered) seq_range_array_add(uids, uid);
+}
+
 static int fts_backend_xapian_lookup(struct fts_backend *_backend, struct mailbox *box, struct mail_search_arg *args, enum fts_lookup_flags flags, struct fts_result *result)
 {
-	if(fts_xapian_settings.verbose>1) i_info("FTS Xapian: fts_backend_xapian_lookup");
-
-	struct xapian_fts_backend *backend = (struct xapian_fts_backend *) _backend;
-
-	if(fts_backend_xapian_set_box(backend, box)<0) return -1;
-
-	long current_time = fts_backend_xapian_current_time();
-
-	Xapian::Database * dbr;
-
-	i_array_init(&(result->maybe_uids),0);
-	i_array_init(&(result->scores),0);
-
-	if(!fts_backend_xapian_open_readonly(backend, &dbr))
-	{
-		i_array_init(&(result->definite_uids),0);
-		return 0;
+	struct xapian_fts_backend *backend = (struct xapian_fts_backend *)_backend;
+	if (fts_backend_xapian_set_box(backend, box) < 0) return -1;
+	i_array_init(&result->definite_uids, 0);
+	i_array_init(&result->maybe_uids, 0);
+	i_array_init(&result->scores, 0);
+	Xapian::Database *db;
+	if (!fts_backend_xapian_open_readonly(backend, &db)) return -1;
+	int status = 0;
+	try {
+		xapian_match_bounds bounds = fts_backend_xapian_bounds(_backend, args, *db,
+			(flags & FTS_LOOKUP_FLAG_AND_ARGS) != 0);
+		fts_backend_xapian_collect(*db, bounds.definite, &result->definite_uids);
+		if(!bounds.exact)fts_backend_xapian_collect(*db, Xapian::Query(Xapian::Query::OP_AND_NOT,
+			bounds.possible, bounds.definite), &result->maybe_uids);
+	} catch (const Xapian::Error &error) {
+		i_error("FTS Xapian: candidate lookup failed");
+		status = -1;
+	} catch (const std::exception &) {
+		i_error("FTS Xapian: candidate allocation failed");
+		status = -1;
 	}
-
-	XQuerySet * qs;
-
-	if((flags & FTS_LOOKUP_FLAG_AND_ARGS) != 0)
-	{
-		if(fts_xapian_settings.verbose>1) i_info("FTS Xapian: FLAG=AND");
-		qs = new XQuerySet(Xapian::Query::OP_AND,fts_xapian_settings.partial);
-	}
-	else
-	{
-		if(fts_xapian_settings.verbose>1) i_info("FTS Xapian: FLAG=OR");
-		qs = new XQuerySet(Xapian::Query::OP_OR,fts_xapian_settings.partial);
-	}
-
-	fts_backend_xapian_build_qs(qs,args,backend->dict_db);
-
-	XResultSet * r=fts_backend_xapian_query(dbr,qs);
-
-	long n=r->size;
-	if(fts_xapian_settings.verbose>0) { i_info("FTS Xapian: Query '%s' -> %ld results",qs->get_string().c_str(),n); }
-
-	i_array_init(&(result->definite_uids),r->size);
-
-	uint32_t uid;
-	for(long i=0;i<n;i++)
-	{
-		try
-		{
-			uid=Xapian::sortable_unserialise(dbr->get_document(r->data[i]).get_value(1));
-			seq_range_array_add(&result->definite_uids, uid);
-		}
-		catch(Xapian::Error e)
-		{
-			i_error("FTS Xapian: %s",e.get_msg().c_str());
-		}
-	}
-	delete(r);
-	delete(qs);
-
-	dbr->close();
-	delete(dbr);
-
-	/* Performance calc */
-	if(fts_xapian_settings.verbose>0) i_info("FTS Xapian: %ld results in %ld ms",n,fts_backend_xapian_current_time() - current_time);
-
-	return 0;
+	db->close();
+	delete db;
+	return status;
 }
 
 static int fts_backend_xapian_lookup_multi(struct fts_backend *_backend, struct mailbox *const boxes[], struct mail_search_arg *args, enum fts_lookup_flags flags, struct fts_multi_result *result)

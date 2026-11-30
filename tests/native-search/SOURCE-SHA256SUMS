@@ -1,0 +1,5 @@
+11c1505c41ff1573e6b3df153b3e7abef1b8368015efca9b9d244190f83fe5f3  src/Makefile.am
+468328fb06327c7e2f9c8893514a9ff57e3f05fb33b08bee04ed6a1155b50e48  src/fts-backend-xapian.cpp
+b479115c7ac6efcf7feb9afb9217aa3df6b60a54caf0b71f3ef576e1743edf5f  src/fts-backend-xapian-functions.cpp
+79de04d71f1adcd9b0d84ba4391247f17069ec8fe2b2079b6791545518d44979  src/fts-native-index.h
+01aa7ccbd8d1aaa472311f79c9124ca750d8d4240f40ceb15cdf5253ed9fd969  src/fts-native-proof.h
