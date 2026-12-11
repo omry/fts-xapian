@@ -4,6 +4,7 @@
    handling mirrors lib-mail/message-search.c (Dovecot authors, LGPL-2.1).
    This is a necessary-condition index: Dovecot still verifies candidate hits. */
 #include <array>
+#include <cmath>
 #include <algorithm>
 #include <unordered_set>
 
@@ -179,6 +180,8 @@ static int native_build_document(struct xapian_fts_backend_update_context *ctx,
         if (!message_decoder_decode_next_block(reader.decoder, &raw, &block)) continue;
         if (block.hdr != NULL) {
             auto *hdr = block.hdr;
+            // Do not prove TEXT misses across malformed non-newline headers.
+            if(hdr->no_newline)doc.proof.streams[1].complete=false;
             // Native TEXT includes the end-of-headers CRLF too.
             doc.proof.add(1,hdr->name,hdr->name_len);
             doc.proof.add(1,hdr->middle,hdr->middle_len);
@@ -201,7 +204,10 @@ static int native_build_document(struct xapian_fts_backend_update_context *ctx,
             doc.add(NATIVE_BODY, block.data, block.size);
         }
     }
-    if (ret == 0 || input->stream_errno != 0) return -1;
+    if (ret == 0 || input->stream_errno != 0) {
+        i_error("FTS Xapian diagnostic: stage=parser ret=%d errno=%d", ret, input->stream_errno);
+        return -1;
+    }
     doc.finish(uid, normalizer == uni_utf8_to_decomposed_titlecase);
     return 1;
 }
@@ -247,8 +253,14 @@ static bool native_index_uid(struct xapian_fts_backend_update_context *ctx, uint
                     backend->dbw = NULL;
                 }
             }
-        } catch (const Xapian::Error &) { ret = -1; }
-          catch (const std::exception &) { ret = -1; }
+        } catch (const Xapian::Error &error) {
+            i_error("FTS Xapian diagnostic: stage=xapian type=%s system=%s", error.get_type(), error.get_error_string());
+            ret = -1;
+        } catch (const std::bad_alloc &) {
+            i_error("FTS Xapian diagnostic: stage=allocation"); ret = -1;
+        } catch (const std::exception &) {
+            i_error("FTS Xapian diagnostic: stage=standard-exception"); ret = -1;
+        }
     } T_END;
     if (ret < 0) {
         ctx->native_failed = true;
@@ -266,6 +278,81 @@ static void native_release_mail(struct xapian_fts_backend_update_context *ctx)
 }
 
 struct native_match {Xapian::Query definite,possible; bool exact=false;};
+
+// Bounded positive proofs from already-indexed word pieces. Never infer a miss.
+static Xapian::Query native_piece_proofs(const Xapian::Database &db,
+    unsigned int scope,const std::string &key,const Xapian::Query &remaining)
+{
+    if(key.size()<3 || !std::all_of(key.begin(),key.end(),native_word_byte) ||
+       db.get_termfreq(native_word_presence(0,key))!=0 ||
+       (scope==NATIVE_TEXT && db.get_termfreq(native_word_presence(1,key))!=0))
+        return Xapian::Query::MatchNothing;
+    Xapian::Enquire sample(db);sample.set_weighting_scheme(Xapian::BoolWeight());
+    sample.set_query(remaining);
+    if(sample.get_mset(0,65).size()<65)return Xapian::Query::MatchNothing;
+    std::vector<Xapian::Query> terms;
+    size_t scanned=0,bytes=0;
+    for(unsigned int stream=0;stream<(scope==NATIVE_TEXT?2u:1u);++stream) {
+        std::string prefix=native_word_presence(stream,"");
+        auto end=db.allterms_end(prefix);
+        for(auto it=db.allterms_begin(prefix);it!=end && scanned<8192 &&
+            bytes<1024*1024 && terms.size()<256;++it) {
+            std::string term=*it;++scanned;bytes+=term.size();
+            if(term.find(key,prefix.size())!=std::string::npos)terms.emplace_back(term);
+        }
+    }
+    if(terms.empty())return Xapian::Query::MatchNothing;
+    return Xapian::Query(Xapian::Query::OP_AND,Xapian::Query("XP1"),
+        Xapian::Query(Xapian::Query::OP_OR,terms.begin(),terms.end()));
+}
+
+static native_match native_stored_candidates(const Xapian::Database &db,
+    unsigned int scope,const std::string &key,Xapian::Query lower,Xapian::Query upper)
+{
+    if(key.find('\0')!=std::string::npos || db.get_termfreq("XP2")==0)return {lower,upper};
+    Xapian::Query remaining(Xapian::Query::OP_AND,
+        Xapian::Query(Xapian::Query::OP_AND_NOT,upper,lower),Xapian::Query("XP2"));
+    Xapian::Query pieces=native_piece_proofs(db,scope,key,remaining);
+    if(!pieces.empty()) {
+        lower=Xapian::Query(Xapian::Query::OP_OR,lower,pieces);
+        remaining=Xapian::Query(Xapian::Query::OP_AND_NOT,remaining,pieces);
+    }
+    // A CR/LF-free key cannot span the header/body newline boundary.
+    bool text_miss=scope==NATIVE_TEXT && key.find_first_of("\r\n")==std::string::npos;
+    Xapian::Query complete_proof("XP2cB");
+    if(scope==NATIVE_TEXT)complete_proof=Xapian::Query(Xapian::Query::OP_AND,
+        complete_proof,Xapian::Query("XP2cH"));
+    bool can_miss=scope==NATIVE_BODY || text_miss;
+    std::vector<Xapian::Query> hits,unknown;
+    for(bool complete:{true,false}) {
+        Xapian::Enquire e(db);e.set_weighting_scheme(Xapian::BoolWeight());
+        e.set_docid_order(Xapian::Enquire::ASCENDING);
+        e.set_query(Xapian::Query(complete?Xapian::Query::OP_AND:Xapian::Query::OP_AND_NOT,
+                                 remaining,complete_proof));
+        Xapian::MSet candidates=e.get_mset(0,db.get_doccount());
+        for(auto it=candidates.begin();it!=candidates.end();++it) {
+            Xapian::Document doc=db.get_document(*it);
+            std::string data=doc.get_data();
+            bool valid=data.size()>=4 && data.size()<=2*NATIVE_PROOF_BYTES+4 &&
+                       data.compare(0,4,"XP2\0",4)==0;
+            bool found=valid && data.find(key,4)!=std::string::npos;
+            if(!found && !(complete && can_miss))continue;
+            double value=Xapian::sortable_unserialise(doc.get_value(1));
+            if(value<1 || value>UINT32_MAX || value!=std::floor(value))
+                throw Xapian::DatabaseCorruptError("FTS candidate UID is invalid");
+            uint32_t uid=static_cast<uint32_t>(value);
+            if(found || !valid)(found?hits:unknown).emplace_back("Q"+std::to_string(uid));
+        }
+    }
+    if(!hits.empty())lower=Xapian::Query(Xapian::Query::OP_OR,lower,
+        Xapian::Query(Xapian::Query::OP_OR,hits.begin(),hits.end()));
+    if(can_miss)upper=Xapian::Query(Xapian::Query::OP_OR,lower,
+        Xapian::Query(Xapian::Query::OP_OR,
+            Xapian::Query(Xapian::Query::OP_OR,unknown.begin(),unknown.end()),
+            Xapian::Query(Xapian::Query::OP_AND_NOT,upper,
+                Xapian::Query(Xapian::Query::OP_AND,Xapian::Query("XP2"),complete_proof))));
+    return {lower,upper,native_subset(db,upper,lower)};
+}
 
 static native_match native_candidates(struct fts_backend *backend,
                                        const Xapian::Database &db,
@@ -314,5 +401,5 @@ static native_match native_candidates(struct fts_backend *backend,
         upper=Xapian::Query(Xapian::Query::OP_OR,lower,
             Xapian::Query(Xapian::Query::OP_AND_NOT,upper,Xapian::Query("XP1cB")));
     }
-    return {lower,upper};
+    return native_stored_candidates(db,scope,key,lower,upper);
 }

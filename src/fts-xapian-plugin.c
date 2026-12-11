@@ -2,6 +2,90 @@
 
 #include "fts-xapian-plugin.h"
 
+/* Best-effort notification only. Reclamation requires independent live-GUID,
+ * process-reference and recovery checks in the background maintenance worker. */
+#include "guid.h"
+#include "mailbox-list.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static MODULE_CONTEXT_DEFINE_INIT(fts_xapian_delete_module,
+                                  &mail_storage_module_register);
+struct fts_xapian_delete_context {
+    union mailbox_module_context module_ctx;
+};
+
+static void fts_xapian_record_deleted(int root, const char *guid)
+{
+    int queue = -1, marker = -1;
+    struct stat st;
+    int saved = 0;
+    if (mkdirat(root, ".deleted", 0700) < 0 && errno != EEXIST) goto failed;
+    queue = openat(root, ".deleted", O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (queue < 0) goto failed;
+    if (fstat(queue, &st) < 0) goto failed;
+    if (st.st_uid != geteuid() || (st.st_mode & 0077) != 0) {
+        errno = EPERM; goto failed;
+    }
+    marker = openat(queue, guid, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0600);
+    if (marker < 0) {
+        if (errno == EEXIST) goto done;
+        goto failed;
+    }
+    if (write(marker, "1\n", 2) != 2) goto failed;
+    /* No fsync on the IMAP path: missed/torn tickets are covered by reconciliation. */
+    goto done;
+failed:
+    saved = errno;
+    i_warning("FTS Xapian: deletion notification unavailable (errno=%d)", saved);
+done:
+    if (marker >= 0) close(marker);
+    if (queue >= 0) close(queue);
+}
+
+static int fts_xapian_delete_box(struct mailbox *box)
+{
+    struct fts_xapian_delete_context *ctx =
+        MODULE_CONTEXT_REQUIRE(box, fts_xapian_delete_module);
+    struct mailbox_metadata metadata;
+    char guid[33];
+    int root = -1;
+    struct stat st;
+    /* Capture identity before successful deletion makes metadata inaccessible.
+     * Neither an unavailable GUID nor a notification failure may fail DELETE. */
+    if (mailbox_get_metadata(box, MAILBOX_METADATA_GUID, &metadata) == 0) {
+        const char *path = mailbox_list_get_root_forced(box->list,
+                                                       MAILBOX_LIST_PATH_TYPE_INDEX);
+        i_strocpy(guid, guid_128_to_string(metadata.guid), sizeof(guid));
+        if (path != NULL) {
+            path = t_strconcat(path, "/xapian-indexes", NULL);
+            root = open(path, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+            if (root >= 0 && (fstat(root, &st) < 0 ||
+                st.st_uid != geteuid() || (st.st_mode & 0022) != 0)) {
+                close(root); root = -1;
+            }
+        }
+    }
+    int ret = ctx->module_ctx.super.delete_box(box);
+    if (ret == 0 && root >= 0) fts_xapian_record_deleted(root, guid);
+    if (root >= 0) close(root);
+    return ret;
+}
+
+static void fts_xapian_mailbox_allocated(struct mailbox *box)
+{
+    struct mailbox_vfuncs *v = box->vlast;
+    if (v->delete_box == NULL) return;
+    struct fts_xapian_delete_context *ctx =
+        p_new(box->pool, struct fts_xapian_delete_context, 1);
+    ctx->module_ctx.super = *v;
+    box->vlast = &ctx->module_ctx.super;
+    v->delete_box = fts_xapian_delete_box;
+    MODULE_CONTEXT_SET(box, fts_xapian_delete_module, ctx);
+}
+
 const char *fts_xapian_plugin_version = DOVECOT_ABI_VERSION;
 
 struct fts_xapian_user_module fts_xapian_user_module = MODULE_CONTEXT_INIT(&mail_user_module_register);
@@ -154,7 +238,8 @@ static void fts_xapian_mail_user_created(struct mail_user *user)
 
 static struct mail_storage_hooks fts_xapian_mail_storage_hooks = 
 {
-	.mail_user_created = fts_xapian_mail_user_created
+	.mail_user_created = fts_xapian_mail_user_created,
+	.mailbox_allocated = fts_xapian_mailbox_allocated
 };
 
 void fts_xapian_plugin_init(struct module *module ATTR_UNUSED)

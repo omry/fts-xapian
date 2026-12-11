@@ -1,7 +1,7 @@
 /* Copyright (c) 2026. LGPL-2.1, like the containing fts-xapian project.
    Positive proofs of native substring matches, never inferred from token bags.
-   Byte positions are the exact proof; word/delimiter positions accelerate
-   ordinary words and phrases without changing their whitespace semantics. */
+   Single word/delimiter terms prove presence; compressed native BODY data
+   resolves remaining substrings. Legacy positional proofs remain readable. */
 #include <array>
 static constexpr size_t NATIVE_PROOF_BYTES=1024*1024;
 static constexpr size_t NATIVE_PROOF_KEY=256;
@@ -12,27 +12,33 @@ static bool native_word_byte(unsigned char c) {
 static std::string native_proof_prefix(unsigned int stream,bool word) {
     return std::string(word?"XP1w":"XP1b")+char('a'+stream);
 }
+static std::string native_word_presence(unsigned int stream,const std::string &key) {
+    return std::string("XP2w")+char('a'+stream)+key;
+}
 struct native_proofs {
     struct stream {
-        Xapian::termpos byte_position=0,word_position=0;
+        Xapian::termpos byte_position=0;
         std::string piece;
         bool has_piece=false,word=false,oversize=false,complete=true,blocked=false;
     };
     Xapian::Document &doc;
     std::array<stream,2> streams; // 0 native BODY; 1 TEXT headers, separate from BODY.
     size_t bytes=0,postings=0;
+    std::string body;
     explicit native_proofs(Xapian::Document &document):doc(document) {}
     void flush(unsigned int h) {
         auto &s=streams[h];
         if(!s.has_piece)return;
-        if(!s.oversize && !s.piece.empty()) {
-            doc.add_posting(native_proof_prefix(h,true)+s.piece,++s.word_position);
+        if(!s.oversize && !s.piece.empty() && (s.word || s.piece.find('\0')==std::string::npos)) {
+            doc.add_boolean_term(native_word_presence(h,s.piece));
             ++postings;
-        }else s.word_position+=2; // Never join across an unrepresented piece.
+        }
         s.piece.clear();s.has_piece=false;s.oversize=false;
     }
     void gap() {
-        for(unsigned int h=0;h<2;++h){flush(h);streams[h].byte_position+=2;streams[h].word_position+=2;}
+        // A non-NUL query cannot match across a native MIME-part reset.
+        if(!body.empty() && body.back()!='\0')body.push_back('\0');
+        for(unsigned int h=0;h<2;++h){flush(h);streams[h].byte_position+=2;}
     }
     void add(unsigned int h,const void *ptr,size_t size) {
         auto &s=streams[h];const auto *data=static_cast<const unsigned char*>(ptr);
@@ -40,8 +46,12 @@ struct native_proofs {
         for(size_t i=0;i<size;++i) {
             if(bytes==NATIVE_PROOF_BYTES){s.complete=false;s.blocked=true;flush(h);return;}
             unsigned char c=data[i];
-            doc.add_posting(native_proof_prefix(h,false)+char(c),++s.byte_position);
-            ++postings;++bytes;
+            if(h!=0) {
+                doc.add_posting(native_proof_prefix(h,false)+char(c),++s.byte_position);
+                ++postings;
+            }
+            if(h==0)body.push_back(c);
+            ++bytes;
             bool word=native_word_byte(c);
             if(s.has_piece && word!=s.word)flush(h);
             if(!s.has_piece){s.has_piece=true;s.word=word;}
@@ -53,7 +63,13 @@ struct native_proofs {
         flush(0);flush(1);
         if(!supported)return;
         doc.add_boolean_term("XP1");
-        if(streams[0].complete)doc.add_boolean_term("XP1cB");
+        {
+            // Xapian compresses document data; no separate codec or store.
+            doc.set_data(std::string("XP2\0",4)+body);
+            doc.add_boolean_term("XP2");
+            if(streams[0].complete)doc.add_boolean_term("XP2cB");
+            if(streams[1].complete)doc.add_boolean_term("XP2cH");
+        }
     }
 };
 static Xapian::Query native_proof_query(unsigned int stream,const std::string &key,bool word) {
@@ -70,6 +86,8 @@ static Xapian::Query native_proof_query(unsigned int stream,const std::string &k
             parts.emplace_back(prefix+key.substr(start,i-start));start=i;
         }
     }
+    if(word && parts.size()==1)parts[0]=Xapian::Query(Xapian::Query::OP_OR,
+        parts[0],Xapian::Query(native_word_presence(stream,key)));
     return parts.size()==1?parts[0]:Xapian::Query(Xapian::Query::OP_PHRASE,parts.begin(),parts.end(),parts.size());
 }
 static Xapian::Query native_proof_key(unsigned int scope,const std::string &key,bool word) {

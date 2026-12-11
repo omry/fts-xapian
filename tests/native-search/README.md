@@ -56,3 +56,42 @@ logs may be inspected locally; no production data is needed. Do not mistake thes
 scripts for a portable image-builder or a qualified production installation path.
 The guest prerequisites above must be supplied separately. No fork-specific
 container build or rerun is claimed by importing these already tested drivers.
+
+## December 11 compressed-proof/lifecycle source sync
+
+The branch now contains the later compressed native-proof representation and
+local5.2-equivalent plugin source. The original drivers above remain useful;
+the local4 provenance paragraphs describe their original execution, not the
+current branch's implementation or a fresh run.
+
+Additional unchanged synthetic drivers/helpers are supplied:
+
+- `bounded-proofs.py`: matching-term/visited-term budgets, malformed EOF headers,
+  header/body-newline literals and source-denied checks.
+- `incremental-compacted.py`: compacted indexes, source-denied legacy bodies,
+  HTML APPEND/COPY/EXPUNGE, writer contention/retry and repeated compaction.
+- `autoindex-compacted.py`: observe background indexing after APPEND before SEARCH.
+- `compact_fixture.py` / `profile-index.cpp`: offline fixture-only compaction,
+  with complete UID/docid stream comparison; the fixture master must be stopped.
+
+Use the same disposable-guest prerequisites and fresh guest per invocation.
+Compile the additional helper with a C++20-capable compiler **inside the guest**:
+
+```sh
+g++ -O2 -std=c++2a /workflow/tests/native-search/profile-index.cpp -lxapian -o /out/profile-index
+```
+
+Compile `check-index.cpp` and `hold-index-lock.cpp` as described above. Run one of:
+
+```sh
+python3 /workflow/tests/native-search/bounded-proofs.py
+python3 /workflow/tests/native-search/incremental-compacted.py
+python3 /workflow/tests/native-search/autoindex-compacted.py
+```
+
+The updated count helper recognizes compressed BODY/header completeness markers.
+The source transfer verified these copied fixture bytes and Python syntax; it
+claims no fresh execution. The mailbox-deletion ticket implementation was
+separately qualified downstream; its broader coordinator/SQL/package fixture is
+not imported because it is deployment-specific. This repository intentionally
+ships no automatic reclamation worker, package installer or production launcher.

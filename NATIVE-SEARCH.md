@@ -1,73 +1,91 @@
 # Experimental native-search branch
 
-This branch starts from upstream fts-xapian 1.9.3, commit
-`35b623f856c2734eff8ec27e456f0ad808bd35ae`. It is a development fork for validating
-native Dovecot search semantics and resource costs. It is not an upstream release
-or a production deployment recommendation. Upstream discussion and a pull request
-are deferred until the operator is confident in the fork.
+This branch targets native Dovecot substring-search correctness using Xapian.
+It is a public development fork of upstream fts-xapian 1.9.3, commit
+`35b623f856c2734eff8ec27e456f0ad808bd35ae`; it has not been rebased onto newer
+upstream master. The December 11, 2026 update synchronizes the plugin source
+used by the downstream `local5.2` build. It is not an upstream release or a
+claim of support for every Dovecot version. No new protocol matching mode is
+implemented: whole-word search and parsed field equality remain design work.
 
-The initial implementation is the frozen local4 candidate. No further matching
-changes were introduced while transferring it into this repository. The three
-modified existing source files match the 1.9.3 release artifact before patching;
-the applied patch SHA256 is
-`7aa7424eafa85f0da6963a1c8d7d3a4ce75433a172a8fca92d0be2c75501387c`.
-The verified release artifact SHA256 is
-`b2ab1623d45d19f3086e8044957b1572d65659849ccc19bd6b276dac07f98df7`.
-This branch has not been rebased onto upstream's newer master.
+## Changes since the original local4 snapshot
 
-## Matching behavior
+- Replace per-byte BODY positional postings with Xapian-compressed document data
+  and word-piece presence terms, while preserving native verification for
+  incomplete/legacy proofs. Header byte proofs remain; complete-header markers
+  permit safe TEXT negative proofs under the defined conditions.
+- Bound dictionary-assisted positive substring proofs: at most 8,192 visited
+  terms, roughly 1 MiB of term bytes and 256 matching terms. Reaching a budget
+  leaves unresolved candidates; it never proves a miss. Resolve complete stored
+  BODY/TEXT candidates with set operations rather than a Query object per miss.
+- Preserve malformed EOF-header and header/body-newline safety. TEXT and BODY
+  remain decoded native substring predicates, not unordered word-token matching.
+- Skip optional delimiter-presence terms containing NUL bytes. Glass escapes
+  NUL bytes in keys, so a term below the raw piece limit could previously exceed
+  the backend key limit and fail indexing. Stored proof text, grams and native
+  fallback remain available; no index conversion is needed for this guard.
+- Add parser/allocation/Xapian-stage diagnostics without deliberately printing
+  message content or search keys.
+- After successful mailbox DELETE, write a best-effort private GUID ticket in
+  `xapian-indexes/.deleted/`. Failure to notify never fails DELETE. This plugin
+  does **not** reclaim indexes: a separately supplied coordinator must prove
+  GUID absence, open-reference safety and recovery policy before any removal.
+  No deployment-specific coordinator or automatic purge is shipped here.
 
-A word/token hit is not enough to prove an arbitrary substring or phrase.
-The index supplies definite and possible matches against Dovecot's decoded,
-normalized native text. Definite matches are accepted directly; only unresolved
-candidates require native verification. NOT complements the opposite bounds.
-Byte positions prove contiguous substrings; word/delimiter positions provide a
-cheaper proof for words and phrases without discarding spaces or punctuation.
-MIME-part gaps prevent false matches across native part boundaries. BODY proofs
-also prove TEXT; a separate header stream covers TEXT in headers.
+The original snapshot and hashes remain in branch history. Current runtime
+source hashes are in `tests/native-search/SOURCE-SHA256SUMS`.
 
-Proof work is bounded at 1 MiB decoded data per document, 200-byte word pieces,
-and 256-byte query proofs. Missing, legacy or incomplete proof must not establish
-absence. Coverage markers permit safe native fallback for old indexes. Result
-collection uses Boolean weights and UID value streams rather than relevance
-ranking and repeated document retrieval. Ingestion is synchronous with bounded
-writer waits and commits; maxthreads remains relevant to legacy code only.
+## Correctness and compatibility
 
-## Qualification and open limitations
+The backend produces definite/possible UID bounds using the native decoded and
+normalized representation. NOT complements the opposite bounds. An unresolved
+candidate is verified by native Dovecot; missing/incomplete proof is not absence.
+MIME reset boundaries are retained in stored proof text. BODY proofs may establish
+TEXT hits, but BODY-only coverage cannot establish every TEXT miss.
 
-The exact source was previously built as local candidate
-`1.9.3-0+deb11u1+local4` against Dovecot
-`1:2.3.13+dfsg1-2+deb11u5` and Xapian 1.4.18. Synthetic native-oracle qualification
-passed 409 comparisons each in fresh, stock-legacy, previous-candidate-legacy
-and missing-dictionary modes. Source-denied, APPEND/COPY/EXPUNGE, queued indexing,
-and competing-writer checks passed. The imported fixture drivers are unchanged.
-No fresh fork-specific binary build is claimed by this source transfer.
+Proof capture remains bounded: 1 MiB decoded data budget/document, 200-byte
+word pieces, 256-byte query proofs and bounded trigram generation. The existing
+word pieces are implementation evidence for substring search, not Unicode word
+boundary postings. Long tokens and budget overflow require conservative handling.
+NUL-containing queries and unsupported/future payloads retain native verification.
+No new codec, integer encoding or Xapian disk-format fork is introduced.
 
-Additional synthetic scaling runs cover 100, 1,000 and 10,000 messages. In the
-10,000-message, 4 KiB-body fixture, warm SELECT+UID SEARCH medians were about
-37 ms for common words and 63 ms for substrings, versus 311/309 ms for correct
-upstream results. These are fixture measurements, not actual-mail guarantees.
+Old databases remain readable, with conservative native fallback. Fully enriching
+old records with newly available proof requires reindexing those records; ordinary
+indexing of later arrivals does not rewrite old documents. Compaction packs data
+and does not add missing semantic proof. New compacted indexes remain writable.
+Older local4 readers do not understand the new compressed representation. Native
+search with FTS disabled is a recovery option; reader/index-pair rollback and
+mixed-record compatibility must be qualified for the chosen versions. This source
+sync does not authorize an unattended reindex, install or index deletion.
 
-Known costs and gaps remain:
+## Validation provenance and limitations
 
-- The positional index can be much larger: 339 MiB as built for 41 MiB of
-  synthetic messages. A separate 1,000-message index compacted from 50 to 20 MiB.
-- Words beyond the proof budget and absent short strings can fall back to native
-  reads: about 40 ms versus 1–3 ms upstream in the oversize-message fixture.
-- Cross-word fragments in repetitive text can be slower than upstream; cold
-  positional reads can also be expensive.
-- Actual-mail performance and memory economics remain unqualified for local4.
-  Synthetic performance and correctness do not prove general production safety.
-- Explicit FUZZY search policy and current upstream Dovecot-version compatibility
-  are not qualified. This branch intentionally targets native matching semantics;
-  it does not claim to preserve every intentional fuzzy-search policy.
+These changes were previously built and qualified downstream against Debian
+Dovecot 2.3.13 (`1:2.3.13+dfsg1-2+deb11u5`). The deployed-equivalent local5.2
+module SHA256 is
+`d3e2e95826d82ce096bd57b7adabf734daab9ade551d30f428e3579aa52575e4`;
+it ran with Xapian `1.4.33-0~local1`. Xapian version matters: separate upstream
+Glass/compaction fixes were needed for the downstream lifecycle. This plugin
+repository does not contain or install that patched Xapian package.
 
-No automatic index deletion or reindex is provided. Reindexing is needed to add
-proofs to existing entries. Upstream/earlier local modules cannot interpret the
-new representation; rollback requires native search with FTS disabled, or a
-matching retained module/index pair. Production packaging, activation and
-rollback require separate qualification and approval.
+Prior qualifications include indexed/native UID parity, complete/incomplete
+proofs, bounded expansion, malformed headers, Unicode/MIME, denied source reads,
+compacted-index APPEND/COPY/EXPUNGE, background indexing, bounded writer-lock
+failure/retry and deletion notification. Synthetic NUL-key tests demonstrated
+both the old failure and the fixed writer with an unchanged compatible reader.
+The compact representation substantially reduced prior positional storage in a
+measured archive; broad fragment searches and indexing write amplification remain
+costs. None of these measurements is a universal capacity guarantee.
 
-See [synthetic fixture instructions](tests/native-search/README.md). This fork
-contains implementation and synthetic fixtures only, with no mailbox samples,
-private queries, deployment inputs or operational captures.
+This publication reconstructs the exact reviewed source recipe and checks its
+runtime headers against retained qualified outputs. It is **not a fresh binary
+build or a new execution of the regression suite**. Packaging, configuration,
+account rollout, root maintenance helpers and protected operational evidence are
+not copied into this repository. No private mail, query plans, credentials or
+production configuration are included.
+
+Newer Dovecot/FTS ABI support, explicit FUZZY policy, strict resource isolation,
+arbitrary client-query costs and self-contained installation remain unqualified.
+See [synthetic fixture instructions](tests/native-search/README.md). The upstream
+PR/discussion remains deferred; syncing this fork does not submit changes upstream.
