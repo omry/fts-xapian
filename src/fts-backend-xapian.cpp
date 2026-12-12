@@ -96,6 +96,7 @@ struct event_category event_category_fts_xapian = {
 };
 
 #include "fts-backend-xapian-functions.cpp"
+#include "fts-gmword-index.h"
 #include "fts-native-index.h"
 
 

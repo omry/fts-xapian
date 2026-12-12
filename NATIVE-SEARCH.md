@@ -6,7 +6,10 @@ It is a public development fork of upstream fts-xapian 1.9.3, commit
 upstream master. The December 11, 2026 update synchronizes the plugin source
 used by the downstream `local5.2` build. It is not an upstream release or a
 claim of support for every Dovecot version. No new protocol matching mode is
-implemented: whole-word search and parsed field equality remain design work.
+registered here. The December 12 opt-in [word projection](WORD-PROJECTION.md)
+provides a versioned read-only bridge for an external experimental companion;
+it does not advertise Gmail protocol support. Parsed-address matching remains
+outside this backend.
 
 ## Changes since the original local4 snapshot
 
@@ -32,7 +35,7 @@ implemented: whole-word search and parsed field equality remain design work.
   GUID absence, open-reference safety and recovery policy before any removal.
   No deployment-specific coordinator or automatic purge is shipped here.
 
-The original snapshot and hashes remain in branch history. Current runtime
+The original snapshot and hashes remain in branch history. The updated runtime
 source hashes are in `tests/native-search/SOURCE-SHA256SUMS`.
 
 ## Correctness and compatibility
@@ -78,9 +81,10 @@ The compact representation substantially reduced prior positional storage in a
 measured archive; broad fragment searches and indexing write amplification remain
 costs. None of these measurements is a universal capacity guarantee.
 
-This publication reconstructs the exact reviewed source recipe and checks its
-runtime headers against retained qualified outputs. It is **not a fresh binary
-build or a new execution of the regression suite**. Packaging, configuration,
+The December 11 publication reconstructed the exact reviewed local5.2 recipe;
+that source sync was not a fresh runtime qualification. The December 12 word
+projection was built and exercised separately as described in WORD-PROJECTION.md.
+That does not rerun every historical local5.2 qualification. Packaging, configuration,
 account rollout, root maintenance helpers and protected operational evidence are
 not copied into this repository. No private mail, query plans, credentials or
 production configuration are included.

@@ -30,6 +30,7 @@ struct native_buffer {
 struct native_document {
     Xapian::Document doc;
     native_proofs proof;
+    size_t word_terms = 0;
     std::unordered_set<std::string> terms;
     std::array<std::string, NATIVE_SCOPES> tail;
     std::array<bool, NATIVE_SCOPES> complete;
@@ -209,6 +210,7 @@ static int native_build_document(struct xapian_fts_backend_update_context *ctx,
         return -1;
     }
     doc.finish(uid, normalizer == uni_utf8_to_decomposed_titlecase);
+    doc.word_terms = gmword_add(ctx->native_mail, doc.doc);
     return 1;
 }
 
@@ -244,7 +246,7 @@ static bool native_index_uid(struct xapian_fts_backend_update_context *ctx, uint
                 }
                 backend->dbw->replace_document("Q" + std::to_string(uid), doc.doc);
                 ++backend->pending;
-                backend->native_pending_terms += doc.terms.size()+doc.proof.postings;
+                backend->native_pending_terms += doc.terms.size()+doc.proof.postings+doc.word_terms;
                 long free_kb = fts_backend_xapian_get_free_memory(0);
                 if (backend->pending >= 256 || backend->native_pending_terms >= 1000000 ||
                     (free_kb > 0 && free_kb < long(fts_xapian_settings.lowmemory)*1024)) {
