@@ -149,15 +149,14 @@ static void native_header_views(native_document &doc, unsigned int field,
     doc.tail[field].clear();
 }
 
-static int native_build_document(struct xapian_fts_backend_update_context *ctx,
+static int native_build_document(struct mail *mail, normalizer_func_t *normalizer,
                                  uint32_t uid, native_document &doc)
 {
-    if (!mail_set_uid(ctx->native_mail, uid)) return 0; // Concurrent expunge.
+    if (!mail_set_uid(mail, uid)) return 0; // Concurrent expunge.
     struct istream *input;
-    if (mail_get_stream_because(ctx->native_mail, NULL, NULL,
+    if (mail_get_stream_because(mail, NULL, NULL,
                                "fts native candidate indexing", &input) < 0)
         return -1;
-    normalizer_func_t *normalizer = ctx->ctx.backend->ns->user->default_normalizer;
     native_decoder reader(input, normalizer);
     struct message_part *previous = NULL;
     struct message_block raw, block;
@@ -210,7 +209,7 @@ static int native_build_document(struct xapian_fts_backend_update_context *ctx,
         return -1;
     }
     doc.finish(uid, normalizer == uni_utf8_to_decomposed_titlecase);
-    doc.word_terms = gmword_add(ctx->native_mail, doc.doc);
+    doc.word_terms = gmword_add(mail, doc.doc);
     return 1;
 }
 
@@ -236,7 +235,7 @@ static bool native_index_uid(struct xapian_fts_backend_update_context *ctx, uint
     T_BEGIN {
         try {
             native_document doc;
-            ret = native_build_document(ctx, uid, doc);
+            ret = native_build_document(ctx->native_mail, ctx->ctx.backend->ns->user->default_normalizer, uid, doc);
             if (ret > 0) {
                 if (backend->dbw == NULL) {
                     backend->dbw = native_open_writer(backend->xap_db,

@@ -33,6 +33,8 @@ EXTRA_DIST = \
 	fts-native-index.h \
 	fts-native-proof.h \
 	fts-gmword-api.h \
+	fts-gmword-mime.h \
+	fts-gmword-backfill.h \
 	fts-gmword-index.h
 
 noinst_HEADERS = fts-xapian-plugin.h

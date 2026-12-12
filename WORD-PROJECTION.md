@@ -10,7 +10,7 @@ and deployment packaging are not shipped here.
 
 Set `fts_xapian_gmword = v1` in the Dovecot 2.3 plugin settings to opt a user into
 writing and reading these terms. It is off by default. Existing documents remain
-uncovered until rewritten through the normal FTS update API. Ordinary arrival
+uncovered until replaced by normal updates or the bounded backfill API. Ordinary arrival
 indexing does not backfill historical documents. Compaction adds no word terms.
 
 Scopes are decoded global MIME text and independently decoded top-level Subject
@@ -19,6 +19,11 @@ match the qualified companion verifier. Global text includes decoded MIME header
 names/values, textual HTML source and part separators; it does not render HTML or
 OCR images. It intentionally preserves that verifier's header-name behavior.
 Values of repeated Subject headers are never concatenated into a new word.
+
+Profile N3 follows Dovecot 2.3 TEXT part selection. It retains MIME headers
+and text attachments, including HTML, and skips non-text binary payloads before
+decoding. N2 coverage and attempted markers are ignored. Recompute on demand or
+backfill affected rows. Older companions must not interpret N3 proofs.
 
 The schema profile includes ICU and Unicode versions. Coverage and attempted
 markers also include mailbox UIDVALIDITY. GUID-derived paths isolate folders.
@@ -46,6 +51,22 @@ Only covered rows can prove either hits or misses. Unknown rows need source
 verification without trusting potentially stale FTS candidates; callers must not
 infer coverage from a high-water UID. Negation requires the same conservative
 handling. This interface alone is not a complete IMAP query implementation.
+
+## Existing-row backfill
+
+The separate optional `fts_xapian_gmword_backfill_v1` entry point requires an
+open mailbox, a mail object from that mailbox, matching profile and opt-in,
+and an inclusive range of at most 1,000 UIDs. It never uses the ordinary
+database initialization path. Required Glass files and sidecars are checked
+before and after taking the writer lock. Missing or ambiguous native records
+for live UIDs fail the batch. Only existing document IDs are replaced.
+
+Serialize with maintenance and compaction. Pass a cancellation callback.
+Transactions commit at 256 records or one million terms. On failure or
+interruption, earlier commits may persist. Retry the same range in the same
+mailbox generation. A successful call reports processed and skipped counts
+and separate global and Subject coverage totals. Ordinary indexing must catch
+up missing rows first. The API cannot coordinate external writers by itself.
 
 ## Compatibility and qualification
 

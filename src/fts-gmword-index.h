@@ -8,6 +8,7 @@
 #include <ctime>
 extern "C" {
 #include "guid.h"
+#include "fts-gmword-mime.h"
 #include "mailbox-list.h"
 }
 
@@ -85,10 +86,11 @@ static bool gmword_global(struct mail *mail, std::unordered_set<std::string> &te
     gmword_decoder reader(input);
     gmword_buffer text;
     struct message_part *last = nullptr;
+    struct gmword_mime mime{};
     struct message_block raw, decoded;
     int ret;
     while ((ret = message_parser_parse_next_block(reader.parser, &raw)) > 0) {
-        if (message_decoder_decode_next_block(reader.decoder, &raw, &decoded)) {
+        if (gmword_include(&mime, &raw) && message_decoder_decode_next_block(reader.decoder, &raw, &decoded)) {
             if (decoded.part != last) { str_append_c(text.value, '\n'); last = decoded.part; }
             if (decoded.hdr != nullptr) {
                 str_append(text.value, decoded.hdr->name);
@@ -161,18 +163,25 @@ struct gmword_cursor {
     }
 };
 
-extern "C" int fts_xapian_gmword_begin_v1(struct mailbox *box, unsigned int scope,
-    const char *word, const char *profile, uint32_t uidnext, void **cursor) {
-    *cursor = nullptr;
-    if (strcmp(profile, GMWORD_PROFILE) != 0 || scope > 2 || strlen(word) > GMWORD_MAX_WORD) return 0;
-    if (!gmword_enabled(box->storage->user) || FTS_XAPIAN_USER_CONTEXT(box->storage->user) == nullptr) return 0;
+static int gmword_path(struct mailbox *box, std::string &path) {
     struct mailbox_metadata metadata;
     if (mailbox_get_metadata(box, MAILBOX_METADATA_GUID, &metadata) < 0) return -1;
     struct mail_namespace *ns = mailbox_get_namespace(box);
     if (ns->alias_for != nullptr) ns = ns->alias_for;
     const char *root = mailbox_list_get_root_forced(ns->list, MAILBOX_LIST_PATH_TYPE_INDEX);
     if (root == nullptr) return 0;
-    std::string path = std::string(root) + "/" XAPIAN_FILE_PREFIX "/db_" + guid_128_to_string(metadata.guid);
+    path = std::string(root) + "/" XAPIAN_FILE_PREFIX "/db_" + guid_128_to_string(metadata.guid);
+    return 1;
+}
+
+extern "C" int fts_xapian_gmword_begin_v1(struct mailbox *box, unsigned int scope,
+    const char *word, const char *profile, uint32_t uidnext, void **cursor) {
+    *cursor = nullptr;
+    if (strcmp(profile, GMWORD_PROFILE) != 0 || scope > 2 || strlen(word) > GMWORD_MAX_WORD) return 0;
+    if (!gmword_enabled(box->storage->user) || FTS_XAPIAN_USER_CONTEXT(box->storage->user) == nullptr) return 0;
+    std::string path;
+    int available = gmword_path(box, path);
+    if (available != 1) return available;
     struct stat st;
     if (stat(path.c_str(), &st) < 0) return errno == ENOENT ? 0 : -1;
     if (!S_ISDIR(st.st_mode)) return -1;
